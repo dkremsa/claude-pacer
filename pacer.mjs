@@ -72,15 +72,18 @@ function profiles() {
   }
   return out
 }
+/** Both stores are read because Claude Code can leave a stale token in one: when its keychain write fails it
+ *  saves the refreshed token to the file and the keychain keeps the expired one. The later expiry wins. */
 function credential(profile) {
-  let raw
-  try { raw = execFileSync('security', ['find-generic-password', '-s', profile.service, '-w'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() } catch {
+  const found = []
+  try { found.push(JSON.parse(execFileSync('security', ['find-generic-password', '-s', profile.service, '-w'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()).claudeAiOauth || {}) } catch {}
+  const file = join(profile.dir || join(homedir(), '.claude'), '.credentials.json')
+  if (existsSync(file)) try { found.push(JSON.parse(readFileSync(file, 'utf8')).claudeAiOauth || {}) } catch {}
+  if (!found.length) {
     if (!profile.dir) throw new Error('no Claude Code login in the keychain')
-    const file = join(profile.dir, '.credentials.json')
-    if (!existsSync(file)) return null   // a profile nobody has logged into yet is not an error
-    raw = readFileSync(file, 'utf8')
+    return null   // a profile nobody has logged into yet is not an error
   }
-  return JSON.parse(raw).claudeAiOauth || {}
+  return found.sort((a, b) => (b.expiresAt || 0) - (a.expiresAt || 0))[0]
 }
 /** Who the credential belongs to. Asked of the API with the same token the usage read uses, so the two
  *  can never describe different accounts; ~/.claude.json is the offline fallback. */
