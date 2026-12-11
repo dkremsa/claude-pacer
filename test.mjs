@@ -207,3 +207,29 @@ print("OK \\(worst)")`
 }
 
 console.log('ok')
+
+// ── API-equivalent cost (2026-12-11) ─────────────────────────────────────────────────────────────────────
+// It priced every model at the previous generation's family rate (Opus $5/$25 for Opus 5.5's $4/$20), cache reads at
+// 0.1× (0.05× on Opus/Sonnet 5.5, 0.025× on Fable 5.2) and every cache write at 1.25× (1-hour writes are 2×): a week
+// read $1,676 where the transcripts priced at today's rates come to ~$1,099.
+{
+  const { requestCost, costOf, spendSince } = await import('./pacer.mjs')
+  const M = 1e6
+  const u = { input_tokens: M, output_tokens: M, cache_read_input_tokens: M, cache_creation_input_tokens: 2 * M, cache_creation: { ephemeral_1h_input_tokens: M, ephemeral_5m_input_tokens: M } }
+  // Opus 5.5: 4 in + 20 out + 0.2 read + 4×1.25 (5m) + 4×2 (1h) = 37.2
+  assert.ok(Math.abs(requestCost('claude-opus-5-5', u) - 37.2) < 1e-9, 'opus 5.5: ' + requestCost('claude-opus-5-5', u))
+  // the version decides, not the family: Fable 5.1 is 10/50/0.25 → 10+50+0.25+12.5+20 = 92.75; Fable 5.2 8/40/0.2 → 74.2
+  assert.ok(Math.abs(requestCost('claude-fable-5-1', u) - 92.75) < 1e-9)
+  assert.ok(Math.abs(requestCost('claude-fable-5-2', u) - 74.2) < 1e-9)
+  assert.ok(Math.abs(requestCost('claude-opus-5-5[1m]', u) - 37.2) < 1e-9, 'a context suffix on the id still finds its price')
+  // an old sample (no usd) is priced at its family's current rate, a new one by what it stored
+  const now = Date.now()
+  const samples = [
+    { t: now - 1000, tokens: { opus: { input: M, output: 0, cache_write: 0, cache_read: 0, requests: 1 } } },
+    { t: now - 500, tokens: { opus: { input: 0, output: 0, cache_write: 0, cache_read: 0, requests: 1, usd: 1.5 } } },
+    { t: now - 8 * 86400000, tokens: { opus: { input: M, output: 0, cache_write: 0, cache_read: 0, requests: 1, usd: 99 } } },
+  ]
+  const c = costOf(spendSince(samples, 7 * 86400000, now))
+  assert.equal(c.total, 5.5, 'old opus sample $4 (Opus 5.5 input) + a stored $1.50; the 8-day-old one left out: ' + JSON.stringify(c))
+}
+console.log('cost ok')

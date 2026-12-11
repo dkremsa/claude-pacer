@@ -192,18 +192,20 @@ function scanTokens(since, until) {
       if (!(t > since && t <= until)) continue
       const u = d.message?.usage
       if (!u) continue
-      seen.set(d.requestId || d.message?.id || `${f}:${t}`, { model: modelFamily(d.message?.model), u })
+      seen.set(d.requestId || d.message?.id || `${f}:${t}`, { model: modelFamily(d.message?.model), id: d.message?.model, u })
     }
   }
   const tokens = {}
-  for (const { model, u } of seen.values()) {
+  for (const { model, id, u } of seen.values()) {
     if (!model) continue
-    const row = tokens[model] ||= { input: 0, output: 0, cache_write: 0, cache_read: 0, requests: 0 }
+    const row = tokens[model] ||= { input: 0, output: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, requests: 0, usd: 0 }
     row.input += u.input_tokens || 0
     row.output += u.output_tokens || 0
     row.cache_write += u.cache_creation_input_tokens || 0
+    row.cache_write_1h += u.cache_creation?.ephemeral_1h_input_tokens || 0
     row.cache_read += u.cache_read_input_tokens || 0
     row.requests++
+    row.usd += requestCost(id, u)   // priced by the exact model version, not the family
   }
   return tokens
 }
@@ -355,14 +357,40 @@ function advise(ws, samples, fitted, now) {
 function label(w) { return w.kind === 'session' ? 'this session' : w.kind === 'weekly_all' ? 'the week' : w.kind === 'monthly' ? 'the month' : w.kind === 'quota' ? `the ${w.scope} allowance` : w.kind === 'daily' ? `today's ${w.scope || ''} quota`.replace('  ', ' ') : `the ${w.scope} week` }
 
 // ---------------------------------------------------------------- API-equivalent cost
-// First-party API list prices, USD per 1M tokens (input, output); cache write = 1.25× input, cache read = 0.1× input.
-const PRICE = { fable: [10, 50], mythos: [10, 50], opus: [5, 25], sonnet: [3, 15], haiku: [1, 5], other: [5, 25] }
+// First-party API list prices, USD per 1M tokens: [input, output, cache read]. Cache writes: 1.25× input for the
+// 5-minute TTL, 2× for the 1-hour TTL (Claude Code writes mostly 1-hour). Checked against the claude-api skill's
+// model table, 2026-12-11. Matched on the longest id prefix; an id not listed is priced as its family's newest.
+const PRICES = {
+  'claude-fable-5-2': [8, 40, 0.2], 'claude-mythos-5-2': [8, 40, 0.2],
+  'claude-fable-5-1': [10, 50, 0.25], 'claude-mythos-5-1': [10, 50, 0.25], 'claude-fable-5': [10, 50, 1], 'claude-mythos-5': [10, 50, 1],
+  'claude-opus-5-5': [4, 20, 0.2], 'claude-opus-5': [5, 25, 0.5], 'claude-opus-4': [5, 25, 0.5],
+  'claude-sonnet-5-5': [2, 10, 0.1], 'claude-sonnet-5': [2, 10, 0.2], 'claude-sonnet-4': [3, 15, 0.3],
+  'claude-haiku-5-5': [0.1, 0.5, 0.01], 'claude-haiku-4': [1, 5, 0.1],
+}
+const FAMILY_PRICE = { fable: PRICES['claude-fable-5-2'], mythos: PRICES['claude-mythos-5-2'], opus: PRICES['claude-opus-5-5'], sonnet: PRICES['claude-sonnet-5-5'], haiku: PRICES['claude-haiku-5-5'], other: [5, 25, 0.5] }
+const IDS = Object.keys(PRICES).sort((a, b) => b.length - a.length)
+function priceOf(id) {
+  const m = String(id || '').toLowerCase()
+  const k = IDS.find(p => m.startsWith(p) || m.includes(p))
+  return k ? PRICES[k] : FAMILY_PRICE[modelFamily(m) || 'other'] || FAMILY_PRICE.other
+}
+/** One request's API-equivalent USD, from its transcript `usage`. */
+function requestCost(id, u) {
+  const [pin, pout, pread] = priceOf(id)
+  const w = u.cache_creation_input_tokens || 0, w1h = Math.min(w, u.cache_creation?.ephemeral_1h_input_tokens || 0)
+  return ((u.input_tokens || 0) * pin + (w - w1h) * pin * 1.25 + w1h * pin * 2 + (u.cache_read_input_tokens || 0) * pread + (u.output_tokens || 0) * pout) / 1e6
+}
+/** A family row with no usd of its own (an old sample): its family's current price; a write with no TTL split is 5-minute. */
+function familyCost(m, t) {
+  const [pin, pout, pread] = FAMILY_PRICE[m] || FAMILY_PRICE.other
+  const w = t.cache_write || 0, w1h = Math.min(w, t.cache_write_1h || 0)
+  return ((t.input || 0) * pin + (w - w1h) * pin * 1.25 + w1h * pin * 2 + (t.cache_read || 0) * pread + (t.output || 0) * pout) / 1e6
+}
 function costOf(tokens) {
   let total = 0
   const byModel = {}
   for (const [m, t] of Object.entries(tokens)) {
-    const [pin, pout] = PRICE[m] || PRICE.other
-    const usd = (t.input * pin + t.cache_write * pin * 1.25 + t.cache_read * pin * 0.1 + t.output * pout) / 1e6
+    const usd = Number.isFinite(t.usd) ? t.usd : familyCost(m, t)
     byModel[m] = Math.round(usd * 100) / 100
     total += usd
   }
@@ -601,8 +629,9 @@ function spendSince(samples, ms, now) {
   for (const s of samples) {
     if (now - s.t > ms) continue
     for (const [m, t] of Object.entries(s.tokens || {})) {
-      const row = out[m] ||= { input: 0, output: 0, cache_write: 0, cache_read: 0, requests: 0 }
-      for (const k of Object.keys(row)) row[k] += t[k] || 0
+      const row = out[m] ||= { input: 0, output: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, requests: 0, usd: 0 }
+      for (const k of Object.keys(row)) if (k !== 'usd') row[k] += t[k] || 0
+      row.usd += Number.isFinite(t.usd) ? t.usd : familyCost(m, t)   // a sample written before 2026-12-11 has no usd
     }
   }
   return out
@@ -798,7 +827,7 @@ function billing(args) {
 }
 
 // Exported so the retry policy can be tested against a stub server instead of a real provider, and the ended rule on fixtures.
-export { getWithRetry, RETRY_MS, RETRYABLE, ATTEMPT_MS, READ_BUDGET_MS, startReadBudget, settleEnded }
+export { getWithRetry, RETRY_MS, RETRYABLE, ATTEMPT_MS, READ_BUDGET_MS, startReadBudget, settleEnded, requestCost, costOf, spendSince }
 
 // Run the CLI only when this file IS the entry point, so importing it for a test does not fire a tick.
 // Fail-OPEN: if argv[1] cannot be resolved the CLI still runs, because a guard that silently does nothing
