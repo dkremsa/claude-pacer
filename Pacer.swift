@@ -10,7 +10,7 @@ let remindersPath = dir + "/reminders.json"   // written by `pacer remind`
 /// Past this a reading is not live: grey rings, "last checked". `pacer.mjs status` uses the same 30 minutes.
 let staleAfterMs: Double = 30 * 60 * 1000
 
-struct Window { let key: String; let percent: Double; let projected: Double; let speed: Double; let allowed: Double; let hoursLeft: Double?; let long: Bool; let rate: Double; var hoursNext: Double? = nil }
+struct Window { let key: String; let percent: Double; let projected: Double; let speed: Double; let allowed: Double; let hoursLeft: Double?; let long: Bool; let rate: Double; var hoursNext: Double? = nil; var elapsed: Double? = nil }
 /// One subscription seen on this machine. `current` = the login its provider is using right now;
 /// the rest are remembered readings, already rolled past any reset by `pacer.mjs`.
 /// `ended` = the subscription stopped (pacer.mjs `settleEnded`); its windows say nothing any more and `advice` says what happened.
@@ -47,7 +47,7 @@ func loadStatus() -> Status {
         Window(key: w["key"] as? String ?? "", percent: w["percent"] as? Double ?? 0, projected: w["projected"] as? Double ?? 0,
                                 speed: w["speed"] as? Double ?? 0, allowed: w["allowedPerHour"] as? Double ?? 0,
                                 hoursLeft: (w["minutesLeft"] as? Double).map { $0 / 60 }, long: w["long"] as? Bool ?? false, rate: w["rate"] as? Double ?? 0,
-                                hoursNext: (w["nextMinutes"] as? Double).map { $0 / 60 })
+                                hoursNext: (w["nextMinutes"] as? Double).map { $0 / 60 }, elapsed: w["elapsed"] as? Double)
     }
     s.windows = (j["windows"] as? [[String: Any]] ?? []).map(window)
     for a in j["accounts"] as? [[String: Any]] ?? [] {
@@ -329,9 +329,22 @@ final class PanelView: NSView {
             NSColor.labelColor.withAlphaComponent(0.12).setFill()
             NSBezierPath(roundedRect: NSRect(x: pad, y: y, width: inner, height: 6), xRadius: 3, yRadius: 3).fill()
             let p = max(0, min(100, w.percent))
+            // Where the fill would be if the window were spent evenly up to its reset (speed 100). `elapsed` was true
+            // at the tick, so it is moved to now through the window's length, which the two tick figures imply.
+            var due: Double? = nil
+            if let e = w.elapsed, let h = w.hoursLeft, e < 1, h > 0 {
+                let length = h / (1 - e), leftNow = max(0, h - (now - status.accountsT) / 3600000)
+                due = max(0, min(1, 1 - leftNow / length))
+            }
             if p > 0 {
-                usedColor(p).setFill()
+                // With a mark the colour says which side of it the fill is on: green behind, orange past, red well past.
+                if let d = due { let over = p / 100 / max(d, 0.02); (over > 1.25 ? NSColor.systemRed : over > 1 ? .systemOrange : .systemGreen).setFill() }
+                else { usedColor(p).setFill() }
                 NSBezierPath(roundedRect: NSRect(x: pad, y: y, width: max(6, inner * p / 100), height: 6), xRadius: 3, yRadius: 3).fill()
+            }
+            if let d = due {
+                NSColor.labelColor.setFill()
+                NSBezierPath(roundedRect: NSRect(x: pad + min(inner - 2, max(0, inner * d - 1)), y: y - 3, width: 2, height: 12), xRadius: 1, yRadius: 1).fill()
             }
             y += 9
             // Hours left were true at the tick; a remembered account can be read long after, so count from now.
