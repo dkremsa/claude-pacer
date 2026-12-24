@@ -231,22 +231,24 @@ function claudeMinutes(from, to) {
 /** The rate Claude counted a sample's tokens at. */
 const countedAt = t => CLAUDE_RATES.find(r => t > r.from && t <= r.to)?.rate ?? 1
 /** A reset used mid-window (Settings › Usage, or one Anthropic grants) empties the bar and leaves `resetsAt` where it was,
- *  so what is on the bar was spent since THEN, not since the window opened. `since` = the last reading that still had the
- *  old usage. Inside one week usage never falls on its own (samples.jsonl, Aug to Dec 2026: only 80+ to 0), so any fall is
- *  a reset; it empties every bar, so one that was already at 0 takes the same moment. Kept on the limit, so a remembered
- *  login carries it too. */
-function markResets(limits, samples) {
+ *  so the speed is measured from THEN, not from when the window opened. `since` = the first reading after the reset, `base` =
+ *  what the bar showed at it: a reset can leave some behind (2026-12-24: all models 64 to 15 in a minute, Fable 99 to 0), and
+ *  that was not spent since. Inside one week usage never falls on its own, so any fall is a reset; it covers every bar, so one
+ *  that was already at 0 takes the same moment. Kept on the limit, so a remembered login carries it too. */
+function markResets(limits, samples, now) {
   let since = 0
   for (const l of limits) {
     let prev
-    for (const s of [...samples, { limits: [l] }]) {
+    for (const s of [...samples, { t: now, limits: [l] }]) {
       const cur = s.limits?.find(m => m.kind === l.kind && (m.scope || null) === (l.scope || null))
       if (!cur || !(Math.abs(cur.resetsAt - l.resetsAt) < 10 * 60000)) continue   // the server's reset time jitters by a second or so
-      if (prev && cur.percent < prev.percent) since = Math.max(since, prev.t)
-      prev = { t: s.t, percent: cur.percent }
+      if (prev && cur.percent < prev.percent) since = Math.max(since, s.t)
+      prev = cur
     }
   }
-  return limits.map(l => since ? { ...l, since } : l)
+  if (!since) return limits
+  const after = since === now ? null : samples.find(s => s.t === since)
+  return limits.map(l => ({ ...l, since, base: (after ? after.limits.find(m => m.kind === l.kind && (m.scope || null) === (l.scope || null))?.percent : l.percent) ?? 0 }))
 }
 /** `minutes` = how the provider's bar fills over time: claudeMinutes for a Claude login, the clock for the rest. */
 function windows(limits, samples, now, minutes = clockMinutes) {
@@ -276,11 +278,12 @@ function windows(limits, samples, now, minutes = clockMinutes) {
       ahead = (percent - first.p) / minutes(first.t, now) * minutes(now, now + minutesLeft * 60000)
     }
     const elapsedMin = Math.max(clockMinutes(start, now), MIN_ELAPSED * length)
-    const speed = percent / elapsedMin * 60
+    const base = l.since > opened ? Math.min(percent, l.base || 0) : 0   // left on the bar by a reset, not spent since it
+    const speed = (percent - base) / elapsedMin * 60
     // A wrapper's allowance opens on first use, so its first reading is always "a few % at ~0% elapsed" — which
     // extrapolates to hundreds. Until a twentieth of that window has passed there is no speed to speak of yet.
     const tooEarly = l.kind === 'quota' && elapsed < 0.05
-    const projected = tooEarly ? percent : long ? percent / Math.max(spending, MIN_ELAPSED) : percent + Math.max(0, ahead)
+    const projected = tooEarly ? percent : long ? base + (percent - base) / Math.max(spending, MIN_ELAPSED) : percent + Math.max(0, ahead)
     // What you may spend per hour from here to land exactly on TARGET.
     const allowedPerHour = Math.max(0, TARGET - percent) / minutesLeft * 60
     return { key, kind: l.kind, scope: l.scope, percent, long, elapsed, minutesLeft, speed, rate: rate * 60, projected: Number.isFinite(projected) ? projected : percent, allowedPerHour, resetsAt: l.resetsAt }
@@ -756,7 +759,7 @@ async function tick() {
   if (head) {
     const tokens = scanTokens(last, now)
     for (const l of [...unique.filter(x => x !== head), head]) {
-      l.limits = markResets(l.limits, samples.filter(s => s.acct === l.acct.id))
+      l.limits = markResets(l.limits, samples.filter(s => s.acct === l.acct.id), now)
       const sample = { t: now, acct: l.acct.id, limits: l.limits, tokens: l === head ? tokens : {} }
       appendFileSync(SAMPLES, JSON.stringify(sample) + '\n')
       samples.push(sample)

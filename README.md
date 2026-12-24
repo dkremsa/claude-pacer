@@ -64,7 +64,7 @@ When one falls due Pacer posts a notification; clicking it copies `cd <dir> && c
 
 - Week windows: `projected = used% / fraction of the window elapsed`.
 - Time when Claude counts usage at another rate (Holiday 2026: half, Dec 21 – Jan 3) is weighted by that rate, for the speed, the mark on the bar and the fitted weights. The usage API does not announce these; they are listed in `CLAUDE_RATES` in `pacer.mjs`.
-- A reset used mid-week empties the bar and keeps its date, so from then on the speed is measured from that reset. The mark on the bar stays at its place in the whole week.
+- A reset used mid-week empties the bar and keeps its date, so from then on the speed is measured from the first reading after it, on what was added since: a reset can leave some usage behind. The mark on the bar stays at its place in the whole week.
 - The 5-hour session: rate over the last 45 minutes, projected to the reset (a session is bursty; an average since it opened lags).
 - The headline is the worst window.
 

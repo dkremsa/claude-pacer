@@ -255,18 +255,22 @@ console.log('cost ok')
   near(one(week(17, r2), at('2027-01-04T00:00Z'), claudeMinutes).projected, 151, 'the week the spell ends in')
   near(one(week(17, r2), at('2027-01-04T00:00Z')).projected, 84, 'another provider still goes by the clock')
 
-  // A reset 80 h into a full-rate week, then 10 % in 8 h: 88 h to go at that speed is 110, not 10 / 0.52 = 19.
+  // A reset 80 h into a full-rate week, first read at 1 %, then 9 % more in 7 h: 80 h to go at that speed, not 10 / 0.52 = 19.
   const r3 = at('2026-12-19T14:00Z'), used = r3 - 88 * H, now = r3 - 80 * H
   const hist = [{ t: used - H, limits: [week(70, r3)] }, { t: used, limits: [week(90, r3 - 1000)] }, { t: used + H, limits: [week(1, r3)] }]
-  const [marked] = markResets([week(10, r3)], hist)
-  assert.equal(marked.since, used)
-  near(one(marked, now, claudeMinutes).projected, 110, 'after a reset')
+  const [marked] = markResets([week(10, r3)], hist, now)
+  assert.deepEqual([marked.since, marked.base], [used + H, 1])
+  near(one(marked, now, claudeMinutes).projected, 10 + 9 / 7 * 80, 'after a reset')
   near(one(marked, now, claudeMinutes).elapsed, 88 / 168, 'the mark stays at its place in the week after a reset')
-  assert.equal(markResets([week(10, r3 + 7 * 24 * H)], hist)[0].since, undefined, 'the week turning over is not a mid-week reset')
+  assert.equal(markResets([week(10, r3 + 7 * 24 * H)], hist, now)[0].since, undefined, 'the week turning over is not a mid-week reset')
   const fable = percent => ({ ...week(percent, r3), kind: 'weekly_scoped', scope: 'Fable' })
-  const early = markResets([week(0, r3), fable(0)], [{ t: used, limits: [week(4, r3), fable(0)] }])
-  assert.deepEqual(early.map(l => l.since), [used, used], 'a reset used at 4 % counts, and for the bar that was already empty')
-  assert.equal(markResets([week(90, r3)], hist.slice(0, 2))[0].since, undefined, 'no fall, no reset')
+  const early = markResets([week(0, r3), fable(0)], [{ t: used, limits: [week(4, r3), fable(0)] }], now)
+  assert.deepEqual(early.map(l => l.since), [now, now], 'a reset used at 4 % counts, and for the bar that was already empty')
+  assert.equal(markResets([week(90, r3)], hist.slice(0, 2), now)[0].since, undefined, 'no fall, no reset')
+
+  // 2026-12-24: the reset left 15 % behind. It was not spent in that minute, so it is no speed (it read 750).
+  const left = markResets([week(15, r3)], [{ t: now - 60000, limits: [week(64, r3)] }], now)[0]
+  near(one(left, now, claudeMinutes).projected, 15, 'what a reset leaves behind is not speed')
 
   // The five-hour session: 9 points in the last 45 min at full rate, 4 h left at half once the spell has begun.
   const t = at('2026-12-21T19:00Z'), s = p => ({ kind: 'session', scope: null, percent: p, resetsAt: t + 4 * H })
