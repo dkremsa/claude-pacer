@@ -21,7 +21,7 @@
  * reads are discounted. Nobody publishes these; your own account is the only honest source.
  *
  * The PACE number: for each limit window, where you will land at reset if you keep the average
- * speed shown since the window opened (long windows) or the last 45 min (the 5-hour session).
+ * speed shown since the window opened, or since a reset used inside it (long windows) or the last 45 min (the 5-hour session).
  * The headline is the worst window. 100 = you run out exactly at reset. >80 amber, >100 red.
  */
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, readdirSync, statSync, realpathSync } from 'node:fs'
@@ -217,7 +217,39 @@ function loadSamples() {
 }
 
 // ---------------------------------------------------------------- pace
-function windows(limits, samples, now) {
+// Spells when Claude counts usage at another rate: the same work moves the bar `rate`× as far, five-hour, weekly and
+// Fable alike. The usage API does not announce one, so each is entered by hand; if Anthropic ends one early, change `to`.
+const CLAUDE_RATES = [
+  // support.claude.com/en/articles/19096155-holiday-2026-usage-promotion: Dec 21 11am PT to Jan 3 4pm PT, half
+  { from: Date.parse('2026-12-21T19:00:00Z'), to: Date.parse('2027-01-04T00:00:00Z'), rate: 0.5 },
+]
+const clockMinutes = (from, to) => (to - from) / 60000
+/** Minutes between two moments, each weighted by how fast Claude's bar fills in it: steady work fills it in step with THIS. */
+function claudeMinutes(from, to) {
+  return CLAUDE_RATES.reduce((m, r) => m - (1 - r.rate) * Math.max(0, clockMinutes(Math.max(from, r.from), Math.min(to, r.to))), clockMinutes(from, to))
+}
+/** The rate Claude counted a sample's tokens at. */
+const countedAt = t => CLAUDE_RATES.find(r => t > r.from && t <= r.to)?.rate ?? 1
+/** A reset used mid-window (Settings › Usage, or one Anthropic grants) empties the bar and leaves `resetsAt` where it was,
+ *  so what is on the bar was spent since THEN, not since the window opened. `since` = the last reading that still had the
+ *  old usage. Inside one week usage never falls on its own (samples.jsonl, Aug to Dec 2026: only 80+ to 0), so any fall is
+ *  a reset; it empties every bar, so one that was already at 0 takes the same moment. Kept on the limit, so a remembered
+ *  login carries it too. */
+function markResets(limits, samples) {
+  let since = 0
+  for (const l of limits) {
+    let prev
+    for (const s of [...samples, { limits: [l] }]) {
+      const cur = s.limits?.find(m => m.kind === l.kind && (m.scope || null) === (l.scope || null))
+      if (!cur || !(Math.abs(cur.resetsAt - l.resetsAt) < 10 * 60000)) continue   // the server's reset time jitters by a second or so
+      if (prev && cur.percent < prev.percent) since = Math.max(since, prev.t)
+      prev = { t: s.t, percent: cur.percent }
+    }
+  }
+  return limits.map(l => since ? { ...l, since } : l)
+}
+/** `minutes` = how the provider's bar fills over time: claudeMinutes for a Claude login, the clock for the rest. */
+function windows(limits, samples, now, minutes = clockMinutes) {
   return limits.map(l => {
     const key = l.kind + (l.scope ? ':' + l.scope : '')
     const percent = Number.isFinite(l.percent) ? l.percent : 0
@@ -230,18 +262,25 @@ function windows(limits, samples, now) {
     const minutesLeft = Math.max(1, (l.resetsAt - now) / 60000)
     const length = l.windowMin || WINDOW_MIN[l.kind] || Math.max(minutesLeft, 5 * 60)   // a provider that states its own cycle (a billing month) wins
     const long = length > LONG_WINDOW_MIN
-    const elapsed = Math.min(1, Math.max(0, 1 - minutesLeft / length))
+    const opened = Math.min(now, l.resetsAt - length * 60000), start = Math.min(now, Math.max(opened, l.since || 0))
+    const share = from => Math.min(1, Math.max(0, minutes(from, now) / minutes(from, Math.max(l.resetsAt, now + 60000))))
+    // `elapsed` = how far into the whole window we are; the card draws its mark here, and a reset used mid-window does
+    // not move it (the reset date stays). `spending` = the same since that reset, which is what the speed is measured on.
+    const elapsed = share(opened), spending = share(start)
     // Short window: rate over the last 45 min projected to the reset.
     const hist = samples.filter(s => now - s.t <= RATE_WINDOW_MIN * 60000).map(s => ({ t: s.t, p: s.limits.find(m => m.kind === l.kind && (m.scope || null) === (l.scope || null))?.percent })).filter(x => x.p != null)
-    let rate = 0
+    let rate = 0, ahead = 0   // %/min over the last 45 min, and what that adds by the reset
     const first = hist.find(x => Number.isFinite(x.p) && x.p <= percent)
-    if (first && now - first.t > 5 * 60000) rate = (percent - first.p) / ((now - first.t) / 60000)
-    const elapsedMin = Math.max(length - minutesLeft, MIN_ELAPSED * length)
+    if (first && now - first.t > 5 * 60000) {
+      rate = (percent - first.p) / clockMinutes(first.t, now)
+      ahead = (percent - first.p) / minutes(first.t, now) * minutes(now, now + minutesLeft * 60000)
+    }
+    const elapsedMin = Math.max(clockMinutes(start, now), MIN_ELAPSED * length)
     const speed = percent / elapsedMin * 60
     // A wrapper's allowance opens on first use, so its first reading is always "a few % at ~0% elapsed" — which
     // extrapolates to hundreds. Until a twentieth of that window has passed there is no speed to speak of yet.
     const tooEarly = l.kind === 'quota' && elapsed < 0.05
-    const projected = tooEarly ? percent : long ? percent / Math.max(elapsed, MIN_ELAPSED) : percent + Math.max(0, rate) * minutesLeft
+    const projected = tooEarly ? percent : long ? percent / Math.max(spending, MIN_ELAPSED) : percent + Math.max(0, ahead)
     // What you may spend per hour from here to land exactly on TARGET.
     const allowedPerHour = Math.max(0, TARGET - percent) / minutesLeft * 60
     return { key, kind: l.kind, scope: l.scope, percent, long, elapsed, minutesLeft, speed, rate: rate * 60, projected: Number.isFinite(projected) ? projected : percent, allowedPerHour, resetsAt: l.resetsAt }
@@ -294,7 +333,8 @@ function fit(samples, { cacheReadPrior = CLASS_PRIOR.cache_read } = {}) {
     const cur = samples[i].limits.find(l => l.kind === 'weekly_all'), prev = samples[i - 1].limits.find(l => l.kind === 'weekly_all')
     if (!cur || !prev || cur.percent < prev.percent) { bin = null; continue }   // reset: drop the open bin
     bin ||= { start: prev.percent, row: new Array(models.length).fill(0) }
-    models.forEach((m, j) => { const t = samples[i].tokens?.[m]; if (t) bin.row[j] += (t.input * CLASS_PRIOR.input + t.output * CLASS_PRIOR.output + t.cache_write * CLASS_PRIOR.cache_write + t.cache_read * cacheReadPrior) / 1e6 })
+    const counted = countedAt(samples[i].t)
+    models.forEach((m, j) => { const t = samples[i].tokens?.[m]; if (t) bin.row[j] += counted * (t.input * CLASS_PRIOR.input + t.output * CLASS_PRIOR.output + t.cache_write * CLASS_PRIOR.cache_write + t.cache_read * cacheReadPrior) / 1e6 })
     if (cur.percent - bin.start >= FIT_BIN_PCT) { X.push(bin.row); y.push(cur.percent - bin.start); bin = null }
   }
   if (!models.includes('sonnet') || models.length < 2 || X.length < FIT_MIN_BINS) return { models, n: X.length, enough: false }
@@ -333,7 +373,7 @@ function advise(ws, samples, fitted, now) {
   let total = 0
   for (const s of samples) {
     if (s.t < now - (WINDOW_MIN[worst.kind] || 10080) * 60000) continue
-    for (const [m, t] of Object.entries(s.tokens || {})) { const u = units(t) * (weight[m] ?? 5); share[m] = (share[m] || 0) + u; total += u }
+    for (const [m, t] of Object.entries(s.tokens || {})) { const u = units(t) * (weight[m] ?? 5) * countedAt(s.t); share[m] = (share[m] || 0) + u; total += u }
   }
   if (!total) return `spend needs to drop ~${Math.round(cut * 100)}% to fit ${label(worst)} — no per-model data yet`
   for (const m in share) share[m] /= total
@@ -610,7 +650,7 @@ function accountsView(accounts, currentId, samples, now, live, firstId = current
     const current = a.id === currentId || a.id in live   // one live login per provider
     const hist = a.id === currentId ? samples : current ? live[a.id] : []
     // Not logged in = nothing is being spent: it lands at reset exactly where it stands now.
-    const ws = windows(rolled(a.limits || [], now), hist, now).map(w => current ? w : { ...w, speed: 0, rate: 0, projected: w.percent })
+    const ws = windows(rolled(a.limits || [], now), hist, now, a.provider === 'claude' ? claudeMinutes : clockMinutes).map(w => current ? w : { ...w, speed: 0, rate: 0, projected: w.percent })
     const advice = a.ended ? endedLine(a.ended, a.asOf) : a.id === currentId ? advise(ws, hist, null, now) : current ? (advise(ws, hist, null, now) || '').replace(' — no per-model data yet', '') || null : standby(ws)
     // `ended` is not a level roam ranks, so it never runs a session on this login (roam/accounts.mjs RANK).
     const { pace, level } = a.ended ? { pace: null, level: 'ended' } : verdict(ws)
@@ -650,7 +690,7 @@ function buildStatus(limits, all, now, acctId) {
   const samples = all.filter(s => !s.acct || !acctId || s.acct === acctId)
   // Rolled like every account's windows are: a passed reset the server has not turned over yet reads as idle here
   // too, so the top level cannot say 95% while the same login's tab says 0%.
-  const ws = windows(rolled(limits, now), samples, now)
+  const ws = windows(rolled(limits, now), samples, now, claudeMinutes)
   const { pace, level, worst } = verdict(ws)
   const fitted = fit(samples)
   const fitCache1 = fit(samples, { cacheReadPrior: 1 })
@@ -716,6 +756,7 @@ async function tick() {
   if (head) {
     const tokens = scanTokens(last, now)
     for (const l of [...unique.filter(x => x !== head), head]) {
+      l.limits = markResets(l.limits, samples.filter(s => s.acct === l.acct.id))
       const sample = { t: now, acct: l.acct.id, limits: l.limits, tokens: l === head ? tokens : {} }
       appendFileSync(SAMPLES, JSON.stringify(sample) + '\n')
       samples.push(sample)
@@ -827,7 +868,7 @@ function billing(args) {
 }
 
 // Exported so the retry policy can be tested against a stub server instead of a real provider, and the ended rule on fixtures.
-export { getWithRetry, RETRY_MS, RETRYABLE, ATTEMPT_MS, READ_BUDGET_MS, startReadBudget, settleEnded, requestCost, costOf, spendSince }
+export { windows, claudeMinutes, markResets, fit, getWithRetry, RETRY_MS, RETRYABLE, ATTEMPT_MS, READ_BUDGET_MS, startReadBudget, settleEnded, requestCost, costOf, spendSince }
 
 // Run the CLI only when this file IS the entry point, so importing it for a test does not fire a tick.
 // Fail-OPEN: if argv[1] cannot be resolved the CLI still runs, because a guard that silently does nothing

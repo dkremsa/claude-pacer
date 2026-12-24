@@ -233,3 +233,43 @@ console.log('ok')
   assert.equal(c.total, 5.5, 'old opus sample $4 (Opus 5.5 input) + a stored $1.50; the 8-day-old one left out: ' + JSON.stringify(c))
 }
 console.log('cost ok')
+
+// ── usage counted at another rate, and a reset used mid-week (2026-12-22) ───────────────────────────────
+// Holiday 2026: Claude counts usage at half from Dec 21 11am PT to Jan 3 4pm PT, and gives one reset that empties the
+// bar without moving its date. Pacer divided the bar by clock time, so both threw the speed off.
+{
+  const { windows, claudeMinutes, markResets } = await import('./pacer.mjs')
+  const at = Date.parse, H = 3600000, near = (a, b, msg) => assert.ok(Math.abs(a - b) < 0.01, `${msg}: ${a} vs ${b}`)
+  const week = (percent, resetsAt, more) => ({ kind: 'weekly_all', scope: null, percent, resetsAt, ...more })
+  const one = (l, now, minutes, samples = []) => windows([l], samples, now, minutes)[0]
+
+  assert.equal(claudeMinutes(at('2026-12-21T18:00Z'), at('2026-12-21T20:00Z')), 90, 'an hour at full rate, an hour at half')
+  assert.equal(claudeMinutes(at('2026-12-10T00:00Z'), at('2026-12-10T01:00Z')), 60, 'outside the spell it is the clock')
+
+  // Opened Dec 19 14:00Z: 53 h at full rate, then 115 h at half. Steady work of 1 %/h lands on 110.5 whenever it is read.
+  const r1 = at('2026-12-26T14:00Z')
+  near(one(week(53, r1), at('2026-12-21T19:00Z'), claudeMinutes).projected, 110.5, 'as the spell begins')
+  near(one(week(63, r1), at('2026-12-22T15:00Z'), claudeMinutes).projected, 110.5, 'inside it')
+  // The week it ends in: 34 h at half (17 %), then full rate again. By the clock this read 84 and ran out.
+  const r2 = at('2027-01-09T14:00Z')
+  near(one(week(17, r2), at('2027-01-04T00:00Z'), claudeMinutes).projected, 151, 'the week the spell ends in')
+  near(one(week(17, r2), at('2027-01-04T00:00Z')).projected, 84, 'another provider still goes by the clock')
+
+  // A reset 80 h into a full-rate week, then 10 % in 8 h: 88 h to go at that speed is 110, not 10 / 0.52 = 19.
+  const r3 = at('2026-12-19T14:00Z'), used = r3 - 88 * H, now = r3 - 80 * H
+  const hist = [{ t: used - H, limits: [week(70, r3)] }, { t: used, limits: [week(90, r3 - 1000)] }, { t: used + H, limits: [week(1, r3)] }]
+  const [marked] = markResets([week(10, r3)], hist)
+  assert.equal(marked.since, used)
+  near(one(marked, now, claudeMinutes).projected, 110, 'after a reset')
+  near(one(marked, now, claudeMinutes).elapsed, 88 / 168, 'the mark stays at its place in the week after a reset')
+  assert.equal(markResets([week(10, r3 + 7 * 24 * H)], hist)[0].since, undefined, 'the week turning over is not a mid-week reset')
+  const fable = percent => ({ ...week(percent, r3), kind: 'weekly_scoped', scope: 'Fable' })
+  const early = markResets([week(0, r3), fable(0)], [{ t: used, limits: [week(4, r3), fable(0)] }])
+  assert.deepEqual(early.map(l => l.since), [used, used], 'a reset used at 4 % counts, and for the bar that was already empty')
+  assert.equal(markResets([week(90, r3)], hist.slice(0, 2))[0].since, undefined, 'no fall, no reset')
+
+  // The five-hour session: 9 points in the last 45 min at full rate, 4 h left at half once the spell has begun.
+  const t = at('2026-12-21T19:00Z'), s = p => ({ kind: 'session', scope: null, percent: p, resetsAt: t + 4 * H })
+  near(windows([s(20)], [{ t: t - 45 * 60000, limits: [s(11)] }], t, claudeMinutes)[0].projected, 44, 'session')
+}
+console.log('rates ok')
