@@ -1,5 +1,5 @@
 // Pacer — menu-bar pace for your AI coding subscriptions (Claude Code, Codex). Reads ~/.claude/pacer/status.json
-// (written by `pacer.mjs tick`, launchd every 10 min). Menu bar = two speed rings (session, week; week, model week where a login has no session limit);
+// (written by `pacer.mjs tick`, launchd every 10 min). Menu bar = two rings, each a small copy of its bar on the card (session, week; week, model week where a login has no session limit);
 // speed = projected percent at reset, 100 = you run out exactly at reset. Build: ./build.sh
 import Cocoa
 import UserNotifications
@@ -122,24 +122,37 @@ func countdown(_ hours: Double) -> String {
     return "\(mm)m"
 }
 
-/// One ring. A live login shows SPEED (projected % at reset; past 100 red fills over a full orange ring up to 200, a solid
-/// red disc from there). A remembered
-/// one shows what is USED, since nothing is being spent there — and a window that has reset since
-/// draws as a full green outline, which is the signal to switch back.
+/// Where a window's fill would be if it were spent evenly up to its reset (speed 100). `elapsed` was true at the
+/// tick, so it is moved to `now` through the window's length, which the two tick figures imply.
+func dueShare(_ w: Window, readAt: Double, now: Double) -> Double? {
+    guard let e = w.elapsed, let h = w.hoursLeft, e < 1, h > 0 else { return nil }
+    let length = h / (1 - e), leftNow = max(0, h - (now - readAt) / 3600000)
+    return max(0, min(1, 1 - leftNow / length))
+}
+/// The one colour of a window, for its bar and its ring. With a mark it says which side of it the fill is on:
+/// green behind, orange past, red well past. Without one it goes by what is used.
+func fillColor(_ percent: Double, due: Double?) -> NSColor {
+    guard let d = due else { return usedColor(percent) }
+    let over = percent / 100 / max(d, 0.02)
+    return over > 1.25 ? .systemRed : over > 1 ? .systemOrange : .systemGreen
+}
+
 /// Identifies a reset CYCLE by the absolute instant it ends — read time plus what is left — so it is constant
 /// within a cycle and jumps by a whole window at a turnover. Never derive this from a countdown: `hoursLeft`
 /// shrinks between reads, which is what let the 90% warning re-arm every ~3 hours. Extracted so a check can
 /// compile it without the app (see test.mjs).
 func cycleId(_ readAtMs: Double, _ hoursLeft: Double) -> Int { Int(readAtMs / 1000 + hoursLeft * 3600) }
 
-func drawRing(_ w: Window?, live: Bool, stale: Bool, ended: Bool = false, center c: NSPoint, radius r: CGFloat, line: CGFloat) {
+/// One ring = its window's bar on the card, bent round: the same fill (% used) in the same colour. Used up is a solid
+/// red disc. On a remembered login a window that has reset since draws as a full green outline: the signal to switch back.
+func drawRing(_ w: Window?, readAt: Double, live: Bool, stale: Bool, ended: Bool = false, center c: NSPoint, radius r: CGFloat, line: CGFloat) {
     if ended {   // an empty red outline: nothing left to measure, and not the green outline of a window that reset
         let track = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
         track.lineWidth = line; NSColor.systemRed.withAlphaComponent(0.55).setStroke(); track.stroke()
         return
     }
-    let value = live ? (w?.projected ?? 0) : (w?.percent ?? 0)
-    if w != nil, !stale, live ? value >= 200 : value >= 100 {
+    let value = w?.percent ?? 0
+    if !stale, value >= 100 {
         NSColor.systemRed.setFill()
         NSBezierPath(ovalIn: NSRect(x: c.x - r - line / 2, y: c.y - r - line / 2, width: r * 2 + line, height: r * 2 + line)).fill()
         return
@@ -148,13 +161,11 @@ func drawRing(_ w: Window?, live: Bool, stale: Bool, ended: Bool = false, center
     track.lineWidth = line
     let fresh = !live && w != nil && value == 0
     (fresh ? NSColor.systemGreen.withAlphaComponent(0.85) : NSColor.labelColor.withAlphaComponent(0.25)).setStroke(); track.stroke()
-    guard w != nil, value > 0 else { return }
-    let fill = live && value > 100 ? value - 100 : value
-    if live, !stale, value > 100 { NSColor.systemOrange.setStroke(); track.stroke() }
+    guard let w, value > 0 else { return }
     let arc = NSBezierPath()
-    arc.appendArc(withCenter: c, radius: r, startAngle: 90, endAngle: 90 - 360 * min(fill, 100) / 100, clockwise: true)
+    arc.appendArc(withCenter: c, radius: r, startAngle: 90, endAngle: 90 - 360 * min(value, 100) / 100, clockwise: true)
     arc.lineWidth = line; arc.lineCapStyle = .round
-    (stale ? NSColor.secondaryLabelColor : live ? levelColor(value) : usedColor(value)).setStroke(); arc.stroke()
+    (stale ? NSColor.secondaryLabelColor : fillColor(value, due: dueShare(w, readAt: readAt, now: Date().timeIntervalSince1970 * 1000))).setStroke(); arc.stroke()
 }
 /// Session then week where a provider has them; week then its model-scoped week where the login has no session
 /// limit; otherwise its own first two windows (a month, a day's model quotas).
@@ -306,7 +317,7 @@ final class PanelView: NSView {
             if t.id == a.id { NSColor.labelColor.withAlphaComponent(0.14).setFill(); NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7).fill() }
             drawIcon(t.vendor, in: NSRect(x: r.minX + 5, y: r.midY - 5.5, width: 11, height: 11))
             for (k, w) in ringPair(t.windows).enumerated() {
-                drawRing(w, live: t.current, stale: false, ended: t.ended, center: NSPoint(x: r.minX + 27 + CGFloat(k) * 14, y: r.midY), radius: 4.5, line: 2.4)
+                drawRing(w, readAt: status.accountsT, live: t.current, stale: false, ended: t.ended, center: NSPoint(x: r.minX + 27 + CGFloat(k) * 14, y: r.midY), radius: 4.5, line: 2.4)
             }
             if i + 1 < slots.count, slots[i + 1].0 == slots[i].0 {
                 NSColor.separatorColor.setFill(); NSRect(x: r.maxX + tabGap / 2, y: r.minY + 4, width: 1, height: r.height - 8).fill()
@@ -329,17 +340,9 @@ final class PanelView: NSView {
             NSColor.labelColor.withAlphaComponent(0.12).setFill()
             NSBezierPath(roundedRect: NSRect(x: pad, y: y, width: inner, height: 6), xRadius: 3, yRadius: 3).fill()
             let p = max(0, min(100, w.percent))
-            // Where the fill would be if the window were spent evenly up to its reset (speed 100). `elapsed` was true
-            // at the tick, so it is moved to now through the window's length, which the two tick figures imply.
-            var due: Double? = nil
-            if let e = w.elapsed, let h = w.hoursLeft, e < 1, h > 0 {
-                let length = h / (1 - e), leftNow = max(0, h - (now - status.accountsT) / 3600000)
-                due = max(0, min(1, 1 - leftNow / length))
-            }
+            let due = dueShare(w, readAt: status.accountsT, now: now)
             if p > 0 {
-                // With a mark the colour says which side of it the fill is on: green behind, orange past, red well past.
-                if let d = due { let over = p / 100 / max(d, 0.02); (over > 1.25 ? NSColor.systemRed : over > 1 ? .systemOrange : .systemGreen).setFill() }
-                else { usedColor(p).setFill() }
+                fillColor(p, due: due).setFill()
                 NSBezierPath(roundedRect: NSRect(x: pad, y: y, width: max(6, inner * p / 100), height: 6), xRadius: 3, yRadius: 3).fill()
             }
             if let d = due {
@@ -471,7 +474,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
 
     /// Two rings (`ringPair`) for the account whose TAB is open — the tab outlives the menu, so the
     /// menu bar and the card say the same thing rather than the icon silently meaning a different subscription.
-    /// A remembered login shows what is used, exactly as its tab does. (`status.json`'s top level stays pinned
+    /// (`status.json`'s top level stays pinned
     /// to the default Claude login regardless: that is roam's contract, not this icon's.)
     func rings(_ a: Account?, _ s: Status, live: Bool) -> NSImage {
         let pick = ringPair(a?.windows ?? s.windows)
@@ -479,7 +482,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         let stale = live && Date().timeIntervalSince1970 * 1000 - (a?.asOf ?? s.t) > staleAfterMs
         return NSImage(size: NSSize(width: 56, height: 18), flipped: false) { _ in
             drawIcon(vendor, in: NSRect(x: 1, y: 2, width: 14, height: 14))
-            for (i, w) in pick.enumerated() { drawRing(w, live: live, stale: stale, ended: a?.ended ?? false, center: NSPoint(x: 28 + CGFloat(i) * 19, y: 9), radius: 6, line: 3) }
+            for (i, w) in pick.enumerated() { drawRing(w, readAt: a == nil ? s.t : s.accountsT, live: live, stale: stale, ended: a?.ended ?? false, center: NSPoint(x: 28 + CGFloat(i) * 19, y: 9), radius: 6, line: 3) }
             return true
         }
     }
@@ -488,16 +491,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         let s = loadStatus()
         let stale = Date().timeIntervalSince1970 * 1000 - s.t > staleAfterMs
         panel.status = s   // before the icon: it reads the tab, and a tab whose account is gone is reset here
-        // ONE `live`, feeding both the drawing and the words: a remembered login has no speed, so `drawRing`
-        // fills its rings with what was USED and colours them on a different ladder. Deriving the tooltip from the
-        // same flag is what stops it explaining a red ring on a scale the ring was not drawn to.
+        // ONE `live`, feeding both the drawing and the words.
         let shown = panel.account
         let live = shown?.current ?? true
         item.button?.attributedTitle = NSAttributedString(string: "")
         item.button?.image = rings(shown, s, live: live)
         let what = ringPair(shown?.windows ?? s.windows).compactMap { $0.map { $0.key.hasPrefix("weekly_scoped:") ? name($0.key) : name($0.key).lowercased() } }.joined(separator: " and ")
-        let scale = live ? what + " speed (projected % at reset; solid red = runs out first)"
-                         : what + " used at the last check (green = it has reset since; solid red = used up)"
+        let scale = live ? what + " used (green = behind an even spend; solid red = used up)"
+                         : what + " used at the last check (full green ring = it has reset since; solid red = used up)"
         item.button?.toolTip = [shown?.title ?? providerNames[shown?.provider ?? "claude"], shown?.email]
             .compactMap { $0 }.joined(separator: " · ") + " — " + scale
         if !stale { notifyIfNeeded(s) }
